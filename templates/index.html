@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeExplainer - Python 报错解释器</title>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
@@ -227,6 +228,11 @@
       if (saved === 'dark') setTheme('dark');
     })();
 
+    // 渲染模型输出：marked 转 Markdown 后经 DOMPurify 消毒，防止 XSS
+    function renderAnswer(text) {
+      document.getElementById('answer').innerHTML = DOMPurify.sanitize(marked.parse(text));
+    }
+
     async function ask() {
       const q = document.getElementById('q').value.trim();
       const panelEl = document.getElementById('panel');
@@ -239,13 +245,16 @@
 
       panelEl.style.display = 'none';
       answerEl.classList.remove('error');
+      answerEl.textContent = '';
       loadingEl.style.display = 'block';
       btnEl.disabled = true;
 
       const start = performance.now();
+      let answer = '';
 
       try {
-        const res = await fetch('/api/ask', {
+        // 走 SSE 流式接口，边生成边渲染
+        const res = await fetch('/api/chat/stream', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({question: q})
@@ -253,13 +262,41 @@
 
         if (!res.ok) throw new Error(await res.text());
 
-        const data = await res.json();
-        answerEl.innerHTML = marked.parse(data.answer);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream: true});
+
+          // SSE 以空行分隔事件，最后一段可能不完整，留到下一轮
+          const events = buffer.split('\n\n');
+          buffer = events.pop();
+
+          for (const evt of events) {
+            const line = evt.trim();
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') continue;
+
+            const data = JSON.parse(payload);
+            if (data.error) throw new Error(data.error);
+
+            answer += data.content || '';
+            loadingEl.style.display = 'none';
+            panelEl.style.display = 'block';
+            renderAnswer(answer);
+          }
+        }
+
+        if (!answer) throw new Error('未收到模型输出，请确认 Ollama 已启动');
       } catch (e) {
         answerEl.classList.add('error');
-        answerEl.innerHTML = '❌ 出错了：' + e.message;
+        answerEl.textContent = '❌ 出错了：' + e.message;
       } finally {
-        // 行为层修复：耗时显示 + 结果出现时自动滚入视野
+        // 耗时显示 + 结果出现时自动滚入视野
         elapsedEl.textContent = ((performance.now() - start) / 1000).toFixed(1) + 's';
         loadingEl.style.display = 'none';
         panelEl.style.display = 'block';
